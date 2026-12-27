@@ -1,0 +1,58 @@
+{
+  "generatedAt": "2026-12-27T23:56:44.246301+00:00",
+  "successful": [
+    {
+      "countryIso2": "DE",
+      "itemCount": 7112,
+      "dataSource": "germany_bls"
+    },
+    {
+      "countryIso2": "CA",
+      "itemCount": 5983,
+      "dataSource": "canada_cnf"
+    },
+    {
+      "countryIso2": "GB",
+      "itemCount": 2881,
+      "dataSource": "uk_cofid"
+    }
+  ],
+  "failed": [
+    {
+      "kind": "national",
+      "countryIso2": "FR",
+      "dataSource": "france_ciqual",
+      "reason": "HTTP Error 503: Service Unavailable",
+      "httpStatus": 503,
+      "generationTimestamp": "2026-12-27T23:56:41.195960+00:00",
+      "retainedExistingPack": true,
+      "retainedItemCount": 3417
+    }
+  ],
+  "retained": [
+    {
+      "countryIso2": "FR",
+      "dataSource": "france_ciqual",
+      "itemCount": 3417,
+      "reason": "HTTP Error 503: Service Unavailable"
+    }
+  ],
+  "published": [
+    {
+      "countryIso2": "DE",
+      "itemCount": 7112,
+      "dataSource": "germany_bls"
+    },
+    {
+      "countryIso2": "CA",
+      "itemCount": 5983,
+      "dataSource": "canada_cnf"
+    },
+    {
+      "countryIso2": "GB",
+      "itemCount": 2881,
+      "dataSource": "uk_cofid"
+    }
+  ],
+  "availableNationalDatabases": 5
+}
