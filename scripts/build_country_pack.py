@@ -24,6 +24,8 @@ DUMP_URL = os.getenv(
 )
 DOWNLOAD_STALL_TIMEOUT_SECONDS = int(os.getenv("OFF_DOWNLOAD_STALL_TIMEOUT_SECONDS", "120"))
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+DOWNLOAD_MAX_RETRIES = 5
+RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
 
 TARGET_TOTAL_BYTES = 7_000_000
 TARGET_MAIN_BYTES = 5_000_000
@@ -305,6 +307,27 @@ def ensure_cache_dir():
     os.makedirs(CACHE_DIR, exist_ok=True)
 
 
+def retry_delay(attempt, response=None):
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.0, float(retry_after))
+            except (TypeError, ValueError):
+                try:
+                    from email.utils import parsedate_to_datetime
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    return max(
+                        0.0,
+                        (retry_at - datetime.now(timezone.utc)).total_seconds(),
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+    return min(30.0, 1.0 * (2 ** attempt))
+
+
 def ensure_dump(download_if_missing=True, force_download=False):
     ensure_cache_dir()
 
@@ -323,47 +346,81 @@ def ensure_dump(download_if_missing=True, force_download=False):
         os.remove(temp_path)
 
     try:
-        response = requests.get(
-            DUMP_URL,
-            stream=True,
-            timeout=(30, DOWNLOAD_STALL_TIMEOUT_SECONDS),
-            headers={"User-Agent": USER_AGENT},
-        )
-        response.raise_for_status()
-
-        total_bytes = int(response.headers.get("Content-Length", "0") or "0")
-        downloaded_bytes = 0
-        last_reported_mb = -1
-
-        if total_bytes > 0:
-            print(f"OFF CSV dump size: {round(total_bytes / (1024 * 1024), 2)} MB")
-
-        with open(temp_path, "wb") as f:
-            for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
-                if not chunk:
+        for attempt in range(DOWNLOAD_MAX_RETRIES):
+            response = None
+            try:
+                response = requests.get(
+                    DUMP_URL,
+                    stream=True,
+                    timeout=(30, DOWNLOAD_STALL_TIMEOUT_SECONDS),
+                    headers={"User-Agent": USER_AGENT},
+                )
+                if (
+                    response.status_code in RETRYABLE_HTTP_STATUSES
+                    and attempt < DOWNLOAD_MAX_RETRIES - 1
+                ):
+                    delay = retry_delay(attempt, response)
+                    print(
+                        f"Temporary OFF download failure HTTP {response.status_code}; "
+                        f"retrying in {delay:.1f}s "
+                        f"(attempt {attempt + 1}/{DOWNLOAD_MAX_RETRIES})",
+                        flush=True,
+                    )
+                    response.close()
+                    time.sleep(delay)
                     continue
+                response.raise_for_status()
 
-                f.write(chunk)
-                downloaded_bytes += len(chunk)
+                total_bytes = int(response.headers.get("Content-Length", "0") or "0")
+                downloaded_bytes = 0
+                last_reported_mb = -1
 
-                downloaded_mb = downloaded_bytes // (1024 * 1024)
-                if downloaded_mb != last_reported_mb:
-                    last_reported_mb = downloaded_mb
+                if total_bytes > 0:
+                    print(f"OFF CSV dump size: {round(total_bytes / (1024 * 1024), 2)} MB")
 
-                    if total_bytes > 0:
-                        percent = round((downloaded_bytes / total_bytes) * 100, 2)
-                        print(
-                            f"Downloaded {downloaded_mb} MB / "
-                            f"{round(total_bytes / (1024 * 1024), 2)} MB "
-                            f"({percent}%)"
-                        )
-                    else:
-                        print(f"Downloaded {downloaded_mb} MB")
+                with open(temp_path, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
+                        if not chunk:
+                            continue
 
-        shutil.move(temp_path, DUMP_PATH)
-        return DUMP_PATH
+                        f.write(chunk)
+                        downloaded_bytes += len(chunk)
 
+                        downloaded_mb = downloaded_bytes // (1024 * 1024)
+                        if downloaded_mb != last_reported_mb:
+                            last_reported_mb = downloaded_mb
+
+                            if total_bytes > 0:
+                                percent = round((downloaded_bytes / total_bytes) * 100, 2)
+                                print(
+                                    f"Downloaded {downloaded_mb} MB / "
+                                    f"{round(total_bytes / (1024 * 1024), 2)} MB "
+                                    f"({percent}%)"
+                                )
+                            else:
+                                print(f"Downloaded {downloaded_mb} MB")
+
+                shutil.move(temp_path, DUMP_PATH)
+                return DUMP_PATH
+            except requests.RequestException as error:
+                status = getattr(getattr(error, "response", None), "status_code", None)
+                retryable = status in RETRYABLE_HTTP_STATUSES or isinstance(
+                    error,
+                    (requests.Timeout, requests.ConnectionError),
+                )
+                if not retryable or attempt == DOWNLOAD_MAX_RETRIES - 1:
+                    raise
+                delay = retry_delay(attempt, getattr(error, "response", None))
+                print(
+                    f"Temporary OFF network failure: {error}; retrying in "
+                    f"{delay:.1f}s (attempt {attempt + 1}/{DOWNLOAD_MAX_RETRIES})",
+                    flush=True,
+                )
+                time.sleep(delay)
+        raise RuntimeError("OFF CSV dump download exhausted retries")
     finally:
+        if response is not None:
+            response.close()
         if os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
