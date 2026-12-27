@@ -25,9 +25,12 @@ jobs:
         run: pip install openpyxl
 
       - name: Build national packs
+        id: build
+        continue-on-error: true
         run: python scripts/build_national_packs.py
 
       - name: Commit generated national packs
+        if: always()
         run: |
           git config user.name "actions-user"
           git config user.email "actions@github.com"
@@ -39,7 +42,34 @@ jobs:
             countries/CA/national.json \
             countries/CA/national_manifest.json \
             countries/GB/national.json \
-            countries/GB/national_manifest.json
-            
+            countries/GB/national_manifest.json \
+            countries/index.json \
+            countries/failures.json \
+            countries/national_build_summary.json
+
           git commit -m "Build national food packs" || echo "No changes to commit"
           git push
+
+      - name: Report partial or complete national build failure
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+
+          with open("countries/national_build_summary.json", "r", encoding="utf-8") as f:
+              summary = json.load(f)
+
+          failures = summary.get("failed", [])
+          if failures:
+              print(
+                  f"National pack build completed with {len(failures)} failed country "
+                  f"updates: "
+                  + ", ".join(
+                      f"{failure['countryIso2']} ({failure['reason']})"
+                      for failure in failures
+                  )
+              )
+              raise SystemExit(1)
+
+          print("All national pack builds succeeded.")
+          PY

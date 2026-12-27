@@ -1,12 +1,15 @@
 import csv
 import json
+import math
 import os
 import re
 import tempfile
+import time
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -25,6 +28,10 @@ DE_BLS_SOURCE = "national_sources/DE/BLS_4_0_Daten_2025_DE.xlsx"
 
 CIQUAL_DATASET_DOI = "doi:10.57745/RDMHWY"
 CIQUAL_API_BASE = "https://entrepot.recherche.data.gouv.fr/api"
+MAX_RETRIES = 5
+REQUEST_TIMEOUT_SECONDS = 60
+DOWNLOAD_TIMEOUT_SECONDS = 180
+RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
 
 CANADA_CNF_RESOURCE_ID = "019f2a90-e3a9-489d-b6e1-f74f4ba1d006"
 OPEN_CANADA_API_BASE = "https://open.canada.ca/data/api/action"
@@ -71,17 +78,87 @@ def write_json(path, payload):
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
+def retry_delay(attempt, response_headers=None):
+    if response_headers:
+        retry_after = response_headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.0, float(retry_after))
+            except (TypeError, ValueError):
+                try:
+                    from email.utils import parsedate_to_datetime
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    return max(
+                        0.0,
+                        (retry_at - datetime.now(timezone.utc)).total_seconds(),
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+    return min(30.0, 1.0 * (2 ** attempt))
+
+
+def http_status(error):
+    if isinstance(error, HTTPError):
+        return error.code
+    return None
+
+
+def should_retry(error):
+    status = http_status(error)
+    if status is not None:
+        return status in RETRYABLE_HTTP_STATUSES
+    return isinstance(error, (URLError, TimeoutError))
+
+
 def fetch_json(url):
-    request = Request(url, headers={"User-Agent": USER_AGENT})
-    with urlopen(request, timeout=60) as response:
-        return json.loads(response.read().decode("utf-8"))
+    last_error = None
+    for attempt in range(MAX_RETRIES):
+        request = Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"Expected a JSON object from {url}")
+            return payload
+        except Exception as error:
+            last_error = error
+            if not should_retry(error) or attempt == MAX_RETRIES - 1:
+                raise
+            headers = getattr(error, "headers", None)
+            delay = retry_delay(attempt, headers)
+            print(
+                f"Temporary request failure for {url}; retrying in "
+                f"{delay:.1f}s (attempt {attempt + 1}/{MAX_RETRIES})",
+                flush=True,
+            )
+            time.sleep(delay)
+    raise last_error
 
 
 def download_file(url, output_path):
-    request = Request(url, headers={"User-Agent": USER_AGENT})
-    with urlopen(request, timeout=180) as response:
-        with open(output_path, "wb") as f:
-            f.write(response.read())
+    last_error = None
+    for attempt in range(MAX_RETRIES):
+        request = Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+                with open(output_path, "wb") as f:
+                    f.write(response.read())
+            return
+        except Exception as error:
+            last_error = error
+            if not should_retry(error) or attempt == MAX_RETRIES - 1:
+                raise
+            headers = getattr(error, "headers", None)
+            delay = retry_delay(attempt, headers)
+            print(
+                f"Temporary download failure for {url}; retrying in "
+                f"{delay:.1f}s (attempt {attempt + 1}/{MAX_RETRIES})",
+                flush=True,
+            )
+            time.sleep(delay)
+    raise last_error
     
 def find_header(headers, starts_with):
     for header in headers:
@@ -132,6 +209,73 @@ def add_unique_item(items, seen, item):
 
 def is_empty_macro_row(calories, protein, carbs, fat):
     return calories == 0.0 and protein == 0.0 and carbs == 0.0 and fat == 0.0
+
+
+def validate_national_items(country, items):
+    if not items:
+        raise RuntimeError(f"{country}: generated pack is empty")
+
+    for item in items:
+        if not normalize_text(item.get("name")):
+            raise RuntimeError(f"{country}: generated pack contains an item with no name")
+        for field in ("calories", "protein", "carbs", "fat"):
+            value = item.get(field)
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                raise RuntimeError(
+                    f"{country}: generated pack contains invalid {field} for "
+                    f"'{item.get('name')}'"
+                )
+
+    existing_path = os.path.join(OUTPUT_ROOT, country, "national.json")
+    if os.path.exists(existing_path):
+        try:
+            with open(existing_path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+            if isinstance(existing, list) and existing:
+                minimum = max(1, len(existing) * 0.5)
+                if len(items) < minimum:
+                    raise RuntimeError(
+                        f"{country}: generated pack has {len(items)} items, less than "
+                        f"50% of existing valid pack ({len(existing)} items)"
+                    )
+        except (OSError, json.JSONDecodeError):
+            # Corrupt existing data must not block a valid newly generated pack.
+            pass
+
+
+def write_national_pack(country, items, manifest):
+    validate_national_items(country, items)
+
+    country_dir = os.path.join(OUTPUT_ROOT, country)
+    os.makedirs(country_dir, exist_ok=True)
+    national_path = os.path.join(country_dir, "national.json")
+    manifest_path = os.path.join(country_dir, "national_manifest.json")
+
+    national_fd, national_tmp = tempfile.mkstemp(
+        prefix=f"{country}_national_", suffix=".json", dir=country_dir
+    )
+    manifest_fd, manifest_tmp = tempfile.mkstemp(
+        prefix=f"{country}_manifest_", suffix=".json", dir=country_dir
+    )
+    os.close(national_fd)
+    os.close(manifest_fd)
+
+    try:
+        with open(national_tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+        with open(manifest_tmp, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        os.replace(national_tmp, national_path)
+        os.replace(manifest_tmp, manifest_path)
+    finally:
+        for temp_path in (national_tmp, manifest_tmp):
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
 # ============================================================
 # Germany — BLS 4.0
@@ -214,64 +358,69 @@ def build_germany_bls():
 
     national_path = os.path.join(OUTPUT_ROOT, "DE", "national.json")
     national_relative_path = "countries/DE/national.json"
-    manifest_path = os.path.join(
-        OUTPUT_ROOT,
-        "DE",
-        "national_manifest.json",
+    country_dir = os.path.dirname(national_path)
+    os.makedirs(country_dir, exist_ok=True)
+    temp_fd, temp_path = tempfile.mkstemp(
+        prefix="DE_national_manifest_", suffix=".json", dir=country_dir
     )
+    try:
+        with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
 
-    write_json(national_path, items)
+        file_entry = build_file_entry(
+            file_path=temp_path,
+            relative_path=national_relative_path,
+            kind="national",
+            record_count=len(items),
+        )
 
-    file_entry = build_file_entry(
-        file_path=national_path,
-        relative_path=national_relative_path,
-        kind="national",
-        record_count=len(items),
-    )
-
-    manifest = build_standard_manifest(
-        pack_id="bls_de_4_0",
-        pack_type="national",
-        country_iso2="DE",
-        source="germany_bls",
-        source_name=(
-            "Bundeslebensmittelschlüssel (BLS), Version 4.0 "
-            "- Deutsche Nährstoffdatenbank"
-        ),
-        publisher="Max Rubner-Institut",
-        dataset_version="4.0",
-        license_id="CC-BY-4.0",
-        source_url="https://blsdb.de/download",
-        license_url="https://creativecommons.org/licenses/by/4.0/",
-        modified=True,
-        modifications=[
-            "selected energy, protein, carbohydrate and fat fields",
-            "combined German and English food names where available",
-            "normalized text and nutrient values to the MostoFit food schema",
-            "removed records with no energy or macronutrient values",
-            "deduplicated records by normalized food name",
-            "sorted records by food name",
-            "converted the source XLSX workbook to JSON",
-        ],
-        generated_at=utc_now_iso(),
-        record_count=len(items),
-        files=[file_entry],
-        extra_fields={
-            "owner": "Max Rubner-Institut",
-            "itemCount": len(items),
-            "file": national_relative_path,
-            "sourceFile": DE_BLS_SOURCE,
-            "doi": "10.25826/Data20251217-134202-0",
-            "attribution": (
-                "Max Rubner-Institut (2025): "
+        manifest = build_standard_manifest(
+            pack_id="bls_de_4_0",
+            pack_type="national",
+            country_iso2="DE",
+            source="germany_bls",
+            source_name=(
                 "Bundeslebensmittelschlüssel (BLS), Version 4.0 "
-                "- Deutsche Nährstoffdatenbank. Karlsruhe."
+                "- Deutsche Nährstoffdatenbank"
             ),
-        },
-    )
+            publisher="Max Rubner-Institut",
+            dataset_version="4.0",
+            license_id="CC-BY-4.0",
+            source_url="https://blsdb.de/download",
+            license_url="https://creativecommons.org/licenses/by/4.0/",
+            modified=True,
+            modifications=[
+                "selected energy, protein, carbohydrate and fat fields",
+                "combined German and English food names where available",
+                "normalized text and nutrient values to the MostoFit food schema",
+                "removed records with no energy or macronutrient values",
+                "deduplicated records by normalized food name",
+                "sorted records by food name",
+                "converted the source XLSX workbook to JSON",
+            ],
+            generated_at=utc_now_iso(),
+            record_count=len(items),
+            files=[file_entry],
+            extra_fields={
+                "owner": "Max Rubner-Institut",
+                "itemCount": len(items),
+                "file": national_relative_path,
+                "sourceFile": DE_BLS_SOURCE,
+                "doi": "10.25826/Data20251217-134202-0",
+                "attribution": (
+                    "Max Rubner-Institut (2025): "
+                    "Bundeslebensmittelschlüssel (BLS), Version 4.0 "
+                    "- Deutsche Nährstoffdatenbank. Karlsruhe."
+                ),
+            },
+        )
 
-    write_json(manifest_path, manifest)
+        write_national_pack("DE", items, manifest)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
     print(f"Saved Germany BLS national pack: {len(items)} items")
+    return len(items)
 
 
 # ============================================================
@@ -553,8 +702,7 @@ def build_france_ciqual():
 
     items.sort(key=lambda item: item["name"].lower())
 
-    write_json(os.path.join(OUTPUT_ROOT, "FR", "national.json"), items)
-    write_json(os.path.join(OUTPUT_ROOT, "FR", "national_manifest.json"), {
+    manifest = {
         "countryIso2": "FR",
         "source": "france_ciqual",
         "sourceName": "Table de composition nutritionnelle des aliments Ciqual",
@@ -578,9 +726,11 @@ def build_france_ciqual():
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "itemCount": len(items),
         "file": "countries/FR/national.json",
-    })
+    }
+    write_national_pack("FR", items, manifest)
 
     print(f"Saved France CIQUAL national pack: {len(items)} items")
+    return len(items)
 
 
 # ============================================================
@@ -706,8 +856,7 @@ def build_canada_cnf():
 
     items.sort(key=lambda item: item["name"].lower())
 
-    write_json(os.path.join(OUTPUT_ROOT, "CA", "national.json"), items)
-    write_json(os.path.join(OUTPUT_ROOT, "CA", "national_manifest.json"), {
+    manifest = {
         "countryIso2": "CA",
         "source": "canada_cnf",
         "sourceName": "Canadian Nutrient File 2026",
@@ -719,9 +868,11 @@ def build_canada_cnf():
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "itemCount": len(items),
         "file": "countries/CA/national.json",
-    })
+    }
+    write_national_pack("CA", items, manifest)
 
     print(f"Saved Canada CNF national pack: {len(items)} items")
+    return len(items)
 
 
 # ============================================================
@@ -787,8 +938,7 @@ def build_united_kingdom_cofid():
 
     items.sort(key=lambda item: item["name"].lower())
 
-    write_json(os.path.join(OUTPUT_ROOT, "GB", "national.json"), items)
-    write_json(os.path.join(OUTPUT_ROOT, "GB", "national_manifest.json"), {
+    manifest = {
         "countryIso2": "GB",
         "source": "uk_cofid",
         "sourceName": "McCance and Widdowson's Composition of Foods Integrated Dataset 2021",
@@ -798,17 +948,200 @@ def build_united_kingdom_cofid():
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "itemCount": len(items),
         "file": "countries/GB/national.json",
-    })
+    }
+    write_national_pack("GB", items, manifest)
 
     print(f"Saved UK CoFID national pack: {len(items)} items")
+    return len(items)
 # ============================================================
 # Entry point
 # ============================================================
 
+def existing_national_pack(country):
+    national_path = os.path.join(OUTPUT_ROOT, country, "national.json")
+    if not os.path.exists(national_path):
+        return None
+    try:
+        with open(national_path, "r", encoding="utf-8") as f:
+            items = json.load(f)
+        if not isinstance(items, list) or not items:
+            return None
+        for item in items:
+            if not isinstance(item, dict) or not normalize_text(item.get("name")):
+                return None
+            for field in ("calories", "protein", "carbs", "fat"):
+                value = item.get(field)
+                if (
+                    not isinstance(value, (int, float))
+                    or isinstance(value, bool)
+                    or not math.isfinite(value)
+                    or value < 0
+                ):
+                    return None
+        return len(items)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def count_available_national_packs():
+    if not os.path.isdir(OUTPUT_ROOT):
+        return 0
+    return sum(
+        1
+        for country in os.listdir(OUTPUT_ROOT)
+        if os.path.isdir(os.path.join(OUTPUT_ROOT, country))
+        and existing_national_pack(country) is not None
+    )
+
+
+def failure_reason(error):
+    status = http_status(error)
+    reason = str(error).strip() or error.__class__.__name__
+    return reason, status
+
+
+def rebuild_index_if_missing():
+    index_path = os.path.join(OUTPUT_ROOT, "index.json")
+    payload = None
+    if os.path.exists(index_path):
+        try:
+            with open(index_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            payload = None
+
+    if payload and payload.get("countryCount", 0) > 0 and payload.get("countries"):
+        return
+
+    manifests = []
+    if os.path.isdir(OUTPUT_ROOT):
+        for child in sorted(os.listdir(OUTPUT_ROOT)):
+            manifest_path = os.path.join(OUTPUT_ROOT, child, "manifest.json")
+            if not os.path.isfile(manifest_path):
+                continue
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+                if manifest.get("countryIso2"):
+                    manifests.append(manifest)
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    payload = {
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "countryCount": len(manifests),
+        "countries": sorted(manifests, key=lambda x: x["countryIso2"]),
+    }
+    write_json(index_path, payload)
+
+
+def update_failures(failures):
+    failures_path = os.path.join(OUTPUT_ROOT, "failures.json")
+    existing = []
+    if os.path.exists(failures_path):
+        try:
+            with open(failures_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            existing = payload.get("failures", [])
+        except (OSError, json.JSONDecodeError):
+            existing = []
+
+    national_countries = {"DE", "FR", "CA", "GB"}
+    preserved = [
+        entry for entry in existing
+        if entry.get("countryIso2") not in national_countries
+    ]
+    merged = preserved + failures
+    write_json(failures_path, {
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "failureCount": len(merged),
+        "failures": merged,
+    })
+
+
 def main():
-    build_germany_bls()
-    build_france_ciqual()
-    build_canada_cnf()
-    build_united_kingdom_cofid()
+    builders = [
+        ("DE", "germany_bls", build_germany_bls),
+        ("FR", "france_ciqual", build_france_ciqual),
+        ("CA", "canada_cnf", build_canada_cnf),
+        ("GB", "uk_cofid", build_united_kingdom_cofid),
+    ]
+
+    successful = []
+    failed = []
+    retained = []
+
+    for country, source, builder in builders:
+        try:
+            item_count = builder()
+            successful.append({
+                "countryIso2": country,
+                "itemCount": item_count,
+                "dataSource": source,
+            })
+            print(f"SUCCESS: {country} ({source}) - {item_count} items")
+        except Exception as error:
+            reason, status = failure_reason(error)
+            existing_count = existing_national_pack(country)
+            is_retained = existing_count is not None
+            failure = {
+                "kind": "national",
+                "countryIso2": country,
+                "dataSource": source,
+                "reason": reason,
+                "httpStatus": status,
+                "generationTimestamp": datetime.now(timezone.utc).isoformat(),
+                "retainedExistingPack": is_retained,
+                "retainedItemCount": existing_count,
+            }
+            failed.append(failure)
+            if is_retained:
+                retained.append({
+                    "countryIso2": country,
+                    "dataSource": source,
+                    "itemCount": existing_count,
+                    "reason": reason,
+                })
+                print(
+                    f"RETAINED: {country} existing {existing_count}-item pack "
+                    f"after update failure: {reason}"
+                )
+            else:
+                print(f"FAILED: {country} ({source}) - {reason}")
+
+    rebuild_index_if_missing()
+    update_failures(failed)
+
+    summary = {
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "successful": successful,
+        "failed": failed,
+        "retained": retained,
+        "published": successful,
+        "availableNationalDatabases": count_available_national_packs(),
+    }
+    write_json(os.path.join(OUTPUT_ROOT, "national_build_summary.json"), summary)
+
+    print("\nNational pack build summary")
+    print("Successfully generated:", ", ".join(
+        f"{entry['countryIso2']} ({entry['itemCount']})"
+        for entry in successful
+    ) or "none")
+    print("Failed:", ", ".join(
+        f"{entry['countryIso2']} ({entry['reason']})"
+        for entry in failed
+    ) or "none")
+    print("Previously generated packs retained:", ", ".join(
+        f"{entry['countryIso2']} ({entry['itemCount']})"
+        for entry in retained
+    ) or "none")
+    print("Published:", ", ".join(
+        entry["countryIso2"] for entry in successful
+    ) or "none")
+    print("Total available national databases:", summary["availableNationalDatabases"])
+
+    return 1 if failed else 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
