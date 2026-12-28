@@ -20,11 +20,11 @@
     "sorted records by food name",
     "converted the source XLSX workbook to JSON"
   ],
-  "generatedAt": "2026-12-27T23:56:21.825219+00:00",
+  "generatedAt": "2026-12-28T14:45:22.221791+00:00",
   "recordCount": 7112,
   "files": [
     {
-      "name": "DE_national_manifest_v9v2bmge.json",
+      "name": "DE_national_manifest_a0rts_kt.json",
       "path": "countries/DE/national.json",
       "kind": "national",
       "recordCount": 7112,

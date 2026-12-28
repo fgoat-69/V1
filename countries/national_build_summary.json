@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-27T23:56:44.246301+00:00",
+  "generatedAt": "2026-12-28T14:45:46.358290+00:00",
   "successful": [
     {
       "countryIso2": "DE",
@@ -24,7 +24,7 @@
       "dataSource": "france_ciqual",
       "reason": "HTTP Error 503: Service Unavailable",
       "httpStatus": 503,
-      "generationTimestamp": "2026-12-27T23:56:41.195960+00:00",
+      "generationTimestamp": "2026-12-28T14:45:42.279186+00:00",
       "retainedExistingPack": true,
       "retainedItemCount": 3417
     }
