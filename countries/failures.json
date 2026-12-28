@@ -1,16 +1,5 @@
 {
-  "generatedAt": "2026-12-27T23:56:44.130016+00:00",
-  "failureCount": 1,
-  "failures": [
-    {
-      "kind": "national",
-      "countryIso2": "FR",
-      "dataSource": "france_ciqual",
-      "reason": "HTTP Error 503: Service Unavailable",
-      "httpStatus": 503,
-      "generationTimestamp": "2026-12-27T23:56:41.195960+00:00",
-      "retainedExistingPack": true,
-      "retainedItemCount": 3417
-    }
-  ]
+  "generatedAt": "2026-12-28T13:47:51.390579+00:00",
+  "failureCount": 0,
+  "failures": []
 }
